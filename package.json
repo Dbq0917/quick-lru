@@ -16,7 +16,7 @@
 		"node": ">=22"
 	},
 	"scripts": {
-		"test": "xo && node --test test.js && nz"
+		"test": "xo && node --test test.js capacity-regression.test.js && nz"
 	},
 	"files": [
 		"index.js",
@@ -43,7 +43,8 @@
 	"xo": [
 		{
 			"files": [
-				"test.js"
+				"test.js",
+				"capacity-regression.test.js"
 			],
 			"rules": {
 				"node-test/no-conditional-assertion": "off",

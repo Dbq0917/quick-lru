@@ -12,9 +12,9 @@ export type Options<KeyType = unknown, ValueType = unknown> = {
 	readonly maxAge?: number;
 
 	/**
-	The target maximum number of items before evicting the least recently used items. Must be a whole number greater than `0`, or `Infinity`.
+	The exact maximum number of entries stored in the cache. Must be a whole number greater than `0`, or `Infinity`.
 
-	__Note:__ This package uses an [algorithm](https://github.com/sindresorhus/quick-lru#algorithm) which can store up to `2 × maxSize - 1` items for performance reasons. `.size` is capped at `maxSize`.
+	When inserting a new key while the cache is at capacity, the least recently used entry is removed and `onEviction` is called synchronously before the new entry is inserted. `get()`, `getOrInsert()`, `getOrInsertComputed()`, and `set()` on an existing key refresh recency. The cache never stores more than `maxSize` entries, and `.size` reports the actual number of stored entries.
 	*/
 	readonly maxSize: number;
 
@@ -23,7 +23,7 @@ export type Options<KeyType = unknown, ValueType = unknown> = {
 
 	Useful for side effects or for items like object URLs that need explicit cleanup (`revokeObjectURL`).
 
-	__Note:__ This callback is not called for manual removals via `delete()` or `clear()`, or when `set()` overwrites an item. The item is already removed when the callback runs. The callback must be synchronous, and it must not write to the cache.
+	__Note:__ This callback is not called for manual removals via `delete()` or `clear()`, or when `set()` overwrites an item. For LRU pressure, each callback receives the single oldest entry replaced by a new key. The item is already removed when the callback runs. The callback must be synchronous, and it must not write to the cache.
 	*/
 	onEviction?: (key: KeyType, value: ValueType) => void;
 };
@@ -57,6 +57,8 @@ export default class QuickLRU<KeyType, ValueType> extends Map<KeyType, ValueType
 
 	/**
 	Set an item. Returns the instance.
+
+	Setting an existing key replaces its previous value and moves the key to the newest end of the LRU order. A key has exactly one stored entry.
 
 	Individual expiration of an item can be specified with the `maxAge` option. If not specified, the global `maxAge` value will be used in case it is specified in the constructor; otherwise the item will never expire. A value of `0` or less makes the item expire immediately, and a non-numeric or `NaN` value means no expiration.
 
@@ -147,14 +149,16 @@ export default class QuickLRU<KeyType, ValueType> extends Map<KeyType, ValueType
 	expiresIn(key: KeyType): number | undefined;
 
 	/**
-	Update the `maxSize` in-place, discarding items as necessary. Insertion order is mostly preserved, though this is not a strong guarantee.
+	Update the `maxSize` in-place, discarding the oldest entries as necessary. Surviving entries keep their LRU order.
 
 	Useful for on-the-fly tuning of cache sizes in live systems.
 	*/
 	resize(maxSize: number): void;
 
 	/**
-	The stored item count, capped at `maxSize`.
+	The number of entries currently stored.
+
+	Without expired entries awaiting lazy removal, this is always at most `maxSize` and equals the number of entries yielded by iteration. Expired entries remain counted until they are removed by a read, iteration, eviction, or resize.
 	*/
 	get size(): number;
 
