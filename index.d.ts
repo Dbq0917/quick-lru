@@ -12,9 +12,9 @@ export type Options<KeyType = unknown, ValueType = unknown> = {
 	readonly maxAge?: number;
 
 	/**
-	The target maximum number of items before evicting the least recently used items. Must be a whole number greater than `0`, or `Infinity`.
+	The exact maximum number of entries stored in the cache. Must be a whole number greater than `0`, or `Infinity`.
 
-	__Note:__ This package uses an [algorithm](https://github.com/sindresorhus/quick-lru#algorithm) which can store up to `2 × maxSize - 1` items for performance reasons. `.size` is capped at `maxSize`.
+	A new key inserted at capacity removes the current least-recently-used entry before the new entry is stored. The cache never contains more than `maxSize` entries, and `.size` equals the number of stored nodes.
 	*/
 	readonly maxSize: number;
 
@@ -23,9 +23,32 @@ export type Options<KeyType = unknown, ValueType = unknown> = {
 
 	Useful for side effects or for items like object URLs that need explicit cleanup (`revokeObjectURL`).
 
+	For ordinary capacity pressure, each `set()` removes at most one entry and therefore makes at most one per-item callback. Bulk `evict()` and `resize()` report each removed entry through this callback one at a time.
+
 	__Note:__ This callback is not called for manual removals via `delete()` or `clear()`, or when `set()` overwrites an item. The item is already removed when the callback runs. The callback must be synchronous, and it must not write to the cache.
 	*/
 	onEviction?: (key: KeyType, value: ValueType) => void;
+
+	/**
+	Called with evicted entries in removal order, grouped into batches of at most `evictionBatchSize` entries.
+
+	The default and maximum batch size is `10`. This is intended for high-volume cleanup paths that need bounded callback work per invocation. The cache has already removed the entries before this callback runs.
+	*/
+	onEvictionBatch?: (entries: ReadonlyArray<readonly [KeyType, ValueType]>) => void;
+
+	/**
+	Maximum number of entries passed to one `onEvictionBatch` call. Must be a positive whole number. Values greater than `10` are capped at `10`.
+
+	@default 10
+	*/
+	readonly evictionBatchSize?: number;
+
+	/**
+	Keys that should be treated as hot routes and skipped by automatic LRU victim selection while another unpinned entry exists.
+
+	The set only protects keys from capacity eviction triggered by `set()`. Explicit `evict()`, `resize()`, `delete()`, and `clear()` still manage entries normally. Keys can also be added later with `.pin(key)`.
+	*/
+	readonly pinnedKeys?: Iterable<KeyType>;
 };
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -154,7 +177,9 @@ export default class QuickLRU<KeyType, ValueType> extends Map<KeyType, ValueType
 	resize(maxSize: number): void;
 
 	/**
-	The stored item count, capped at `maxSize`.
+	The current number of stored entries.
+
+	Without expired entries awaiting lazy removal, this is always at most `maxSize` and equals the number of entries yielded by iteration. Expired entries remain counted until they are removed by a read, iteration, eviction, or resize.
 	*/
 	get size(): number;
 
@@ -223,4 +248,21 @@ export default class QuickLRU<KeyType, ValueType> extends Map<KeyType, ValueType
 	```
 	*/
 	evict(count?: number): void;
+
+	/**
+	Mark a key as hot and protect it from automatic capacity eviction while an unpinned entry is available.
+
+	Pinning an existing key also moves it to the newest end of the LRU order. Returns the cache instance.
+	*/
+	pin(key: KeyType): this;
+
+	/**
+	Remove the hot protection from a key. Returns the cache instance.
+	*/
+	unpin(key: KeyType): this;
+
+	/**
+	Check whether a key is currently protected by `pin()` or the `pinnedKeys` option.
+	*/
+	isPinned(key: KeyType): boolean;
 }

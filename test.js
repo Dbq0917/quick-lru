@@ -75,22 +75,18 @@ test('maxSize: `Infinity` never evicts', () => {
 	assert.ok(lru.has(999));
 });
 
-test('the read methods work for a key that is only in the old cache', () => {
+test('the read methods work for every stored key', () => {
 	const lru = new QuickLRU({maxSize: 3, maxAge: 10_000});
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.set('3', 3);
-	// `1` to `3` are now in the old cache, and readable.
-	assert.ok(lru.__oldCache.has('1'));
-	assert.ok(lru.__oldCache.has('2'));
-	assert.ok(lru.__oldCache.has('3'));
+	assert.deepEqual([...lru.keys()], ['1', '2', '3']);
 
 	assert.ok(lru.has('1'));
 	assert.equal(lru.peek('1'), 1);
 	assert.ok(lru.expiresIn('1') > 0);
 	assert.equal(lru.get('1'), 1);
-	// Reading promotes it, so it is no longer only in the old cache.
-	assert.equal(lru.__oldCache.has('1'), false);
+	assert.deepEqual([...lru.keys()], ['2', '3', '1']);
 
 	assert.ok(lru.delete('2'));
 	assert.ok(!(lru.has('2')));
@@ -189,9 +185,7 @@ test('.getOrInsert() marks an existing key as recently used', () => {
 	const lru = new QuickLRU({maxSize: 2});
 	lru.set('1', 1);
 	lru.set('2', 2);
-	// `1` is now only in the old cache.
 	assert.equal(lru.getOrInsert('1', 99), 1);
-	assert.equal(lru.__oldCache.has('1'), false);
 	assert.deepEqual([...lru.entriesAscending()], [['2', 2], ['1', 1]]);
 });
 
@@ -413,36 +407,34 @@ test('symbol and `__proto__` keys survive promotion and eviction', () => {
 	assert.ok(lru.size > 0);
 });
 
-test('.get() keeps a recent-cache hit in place, and promotes an old-cache hit', () => {
-	// Moving a recent-cache hit would more than double the cost of `get()`. The position only affects iteration order and which items `evict()` and `resize()` drop.
+test('.get() marks a hit as recently used', () => {
 	const recent = new QuickLRU({maxSize: 3});
 	recent.set('a', 1);
 	recent.set('b', 2);
 	recent.get('a');
-	assert.deepEqual([...recent.entriesAscending()], [['a', 1], ['b', 2]]);
+	assert.deepEqual([...recent.entriesAscending()], [['b', 2], ['a', 1]]);
 
 	const old = new QuickLRU({maxSize: 3});
 	old.set('a', 1);
 	old.set('b', 2);
-	old.set('c', 3); // Rotates, so `a` and `b` are now only in the old cache
+	old.set('c', 3);
 	old.get('a');
 	assert.deepEqual([...old.entriesAscending()], [['b', 2], ['c', 3], ['a', 1]]);
 });
 
-test('.set() updates a recent-cache key in place, and promotes an old-cache key', () => {
-	// Same as `get()`: moving a recent-cache key costs a delete and makes overwrites about 2.5x slower.
+test('.set() updates an existing key and refreshes recency', () => {
 	const recent = new QuickLRU({maxSize: 3});
 	recent.set('a', 1);
 	recent.set('b', 2);
 	recent.set('a', 3);
-	assert.deepEqual([...recent.entriesAscending()], [['a', 3], ['b', 2]]);
-	assert.deepEqual([...recent.entriesDescending()], [['b', 2], ['a', 3]]);
+	assert.deepEqual([...recent.entriesAscending()], [['b', 2], ['a', 3]]);
+	assert.deepEqual([...recent.entriesDescending()], [['a', 3], ['b', 2]]);
 	assert.equal(recent.size, 2);
 
 	const old = new QuickLRU({maxSize: 3});
 	old.set('a', 1);
 	old.set('b', 2);
-	old.set('c', 3); // Rotates, so `a` and `b` are now only in the old cache
+	old.set('c', 3);
 	old.set('a', 4);
 	assert.deepEqual([...old.entriesAscending()], [['b', 2], ['c', 3], ['a', 4]]);
 	assert.equal(old.size, 3);
@@ -534,11 +526,10 @@ test('.delete() reports correctly for every presence state', () => {
 	assert.ok(recent.delete('a'), 'recent key');
 	assert.equal(recent.size, 0, 'size follows');
 
-	const old = new QuickLRU({maxSize: 2});
+	const old = new QuickLRU({maxSize: 3});
 	old.set('a', 1);
 	old.set('b', 2);
 	old.set('c', 3);
-	assert.ok(old.__oldCache.has('a'), '`a` is only in the old cache');
 	assert.ok(old.delete('a'), 'old cache key');
 	assert.equal(old.size, 2);
 	assert.deepEqual([...old.keys()], ['b', 'c']);
@@ -551,16 +542,14 @@ test('.delete() reports correctly for every presence state', () => {
 });
 
 test('.expiresIn() never promotes or removes', () => {
-	const lru = new QuickLRU({maxSize: 2, maxAge: 10_000});
+	const lru = new QuickLRU({maxSize: 3, maxAge: 10_000});
 	lru.set('a', 1);
 	lru.set('b', 2);
 	lru.set('c', 3);
-	// The rotation leaves `a` and `b` only in the old cache.
-	assert.ok(lru.__oldCache.has('a'));
 
 	assert.ok(lru.expiresIn('a') > 0);
-	assert.ok(lru.__oldCache.has('a'), 'still in the old cache');
-	assert.equal(lru.size, 2, 'still counted');
+	assert.deepEqual([...lru.keys()], ['a', 'b', 'c'], 'expiresIn does not reorder');
+	assert.equal(lru.size, 3, 'still counted');
 	assert.equal(lru.expiresIn('missing'), undefined);
 });
 
@@ -570,7 +559,7 @@ test('resize to `Infinity` and back', () => {
 	lru.set('b', 2);
 	lru.resize(Infinity);
 	assert.equal(lru.maxSize, Infinity);
-	assert.equal(lru.__oldCache.size, 0, 'growing folds everything into the recent cache');
+	assert.equal(lru.size, 2, 'existing entries remain');
 
 	// An unbounded cache never rotates, so nothing is dropped.
 	lru.set('c', 3);
@@ -685,7 +674,7 @@ test('.clear()', () => {
 });
 
 test('.keys()', () => {
-	const lru = new QuickLRU({maxSize: 2});
+	const lru = new QuickLRU({maxSize: 3});
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.set('3', 3);
@@ -698,7 +687,7 @@ test('.keys() - accounts for duplicates', () => {
 });
 
 test('.values()', () => {
-	const lru = new QuickLRU({maxSize: 2});
+	const lru = new QuickLRU({maxSize: 3});
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.set('3', 3);
@@ -711,7 +700,7 @@ test('.values() - accounts for duplicates', () => {
 });
 
 test('.[Symbol.iterator]()', () => {
-	const lru = new QuickLRU({maxSize: 2});
+	const lru = new QuickLRU({maxSize: 3});
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.set('3', 3);
@@ -719,7 +708,7 @@ test('.[Symbol.iterator]()', () => {
 });
 
 test('iteration does not yield an item that was already evicted', () => {
-	// A write from the callback can fill the recent cache and rotate, evicting the very entries the loop is walking. Handing those back would report an item as evicted and then let the consumer act on it anyway.
+	// The key snapshot keeps the walk stable while a callback write evicts entries that the walk has not reached yet.
 	const evicted = [];
 	const lru = new QuickLRU({
 		maxSize: 2,
@@ -740,7 +729,7 @@ test('iteration does not yield an item that was already evicted', () => {
 		}
 
 		seen.push(key);
-		if (key !== 'a') {
+		if (key !== 'b') {
 			return;
 		}
 
@@ -748,8 +737,10 @@ test('iteration does not yield an item that was already evicted', () => {
 		lru.set('e', 5);
 	});
 
-	assert.deepEqual(evicted, ['a', 'b']);
+	assert.deepEqual(evicted, ['a', 'b', 'c']);
 	assert.deepEqual(stale, []);
+	assert.deepEqual(seen, ['b']);
+	assert.deepEqual([...lru.keys()], ['d', 'e']);
 });
 
 test('`entriesDescending()` does not yield a key twice when the cache rotates', () => {
@@ -875,11 +866,10 @@ test('iteration survives every kind of write from the callback', () => {
 });
 
 test('all the `Map` iteration methods agree on the order', () => {
-	const lru = new QuickLRU({maxSize: 3});
+	const lru = new QuickLRU({maxSize: 4});
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.set('3', 3);
-	// `1` to `3` are now only in the old cache while `4` is in the recent cache, so the two halves of the dual cache are both populated and in a visible order.
 	lru.set('4', 4);
 
 	// `Map` requires these to all yield the same order, and `.entries()` is documented as starting with the oldest item.
@@ -1045,8 +1035,7 @@ test('`evict()` works on an unbounded cache', () => {
 	assert.equal(lru.size, 1);
 });
 
-test('`size` does not count a key held in both caches twice', () => {
-	// The getter adds the two cache sizes together, so it would count a key twice if it did not subtract the keys that are in both. The cap at `maxSize` hides that whenever the two caches are near full, so this needs the shape where they are not: `evict()` empties the recent cache and leaves the old one partly filled.
+test('`size` matches survivors after `evict()` and a re-set', () => {
 	const lru = new QuickLRU({maxSize: 10});
 	for (let index = 0; index < 10; index++) {
 		lru.set(`key${index}`, index);
@@ -1054,23 +1043,21 @@ test('`size` does not count a key held in both caches twice', () => {
 
 	lru.evict(8);
 	assert.equal(lru.size, 2, 'the two survivors');
-	assert.ok(lru.__oldCache.has('key8'), '`key8` is one of them, and only there');
+	assert.ok(lru.has('key8'), '`key8` is one of the survivors');
 
-	// Writing a key that is only in the old cache leaves a stale copy there, which must not be counted.
+	// Re-setting an existing key replaces its value and keeps one entry.
 	lru.set('key8', 'updated');
 	assert.equal(lru.get('key8'), 'updated');
-	// Writing promoted it to the recent cache, so ascending order puts it last.
 	assert.deepEqual([...lru.keys()], ['key9', 'key8']);
 	assert.equal(lru.size, 2, 'counted once, not twice');
 });
 
-test('a key in both the recent and the old cache is counted and visited once', () => {
+test('re-setting a key is counted and visited once', () => {
 	const lru = new QuickLRU({maxSize: 2});
 	lru.set('1', 1);
 	lru.set('2', 2);
-	// `1` is now only in the old cache, and setting it again leaves a stale copy there.
 	lru.set('1', 3);
-	assert.ok(lru.__oldCache.has('1'));
+	assert.equal(lru.peek('1'), 3);
 	assert.equal(lru.size, 2);
 	assert.equal(lru.get('1'), 3);
 	// `2` is now the older of the two, so ascending order is `2` then `1`.
@@ -1116,9 +1103,8 @@ test('a callback read does not report an overwritten old-cache value', () => {
 	assert.deepEqual([...lru], [['c', 'C']]);
 });
 
-test('`size` stays `min(live items, maxSize)` through a mixed sequence', t => {
+test('`size` stays equal to stored entries through expiry, eviction and resize', t => {
 	t.mock.timers.enable({apis: ['Date'], now: Date.now()});
-	// Walks the relationship between the capped `size` and the items the iterators actually report, across lazy expiry, eviction and resizing.
 	const lru = new QuickLRU({maxSize: 4});
 	for (let index = 1; index <= 4; index++) {
 		lru.set(`live${index}`, index);
@@ -1129,7 +1115,6 @@ test('`size` stays `min(live items, maxSize)` through a mixed sequence', t => {
 	lru.set('live5', 5);
 	t.mock.timers.tick(200);
 
-	// Six live items plus two expired ones are stored, and `size` reports the cap.
 	assert.equal(lru.size, 4);
 	// Expiry is lazy and per item, so the expired ones are still there.
 	assert.ok(lru.expiresIn('perishable1') <= 0);
@@ -1139,24 +1124,26 @@ test('`size` stays `min(live items, maxSize)` through a mixed sequence', t => {
 	assert.equal(lru.peek('perishable1'), undefined);
 	assert.ok(!(lru.has('perishable1')));
 	assert.equal(lru.expiresIn('perishable2') <= 0, true, 'the other is expired but untouched');
-	assert.equal(lru.size, 4);
-
-	// Iterating expires what it walks over, leaving the five live items.
-	assert.deepEqual([...lru.keys()], ['live1', 'live2', 'live3', 'live4', 'live5']);
-	assert.equal(lru.size, 4, 'still capped at maxSize');
-
-	lru.evict(2);
-	const afterEvict = [...lru.keys()];
-	assert.equal(afterEvict.length, 3);
 	assert.equal(lru.size, 3);
 
-	lru.resize(2);
-	assert.deepEqual([...lru.keys()], afterEvict.slice(1));
+	// Iterating expires what it walks over.
+	assert.deepEqual([...lru.keys()], ['live4', 'live5']);
 	assert.equal(lru.size, 2);
+
+	lru.set('live6', 6);
+	lru.set('live7', 7);
+	assert.deepEqual([...lru.keys()], ['live4', 'live5', 'live6', 'live7']);
+
+	lru.evict(2);
+	assert.deepEqual([...lru.keys()], ['live6', 'live7']);
+	assert.equal(lru.size, 2);
+
+	lru.resize(1);
+	assert.deepEqual([...lru.keys()], ['live7']);
+	assert.equal(lru.size, 1);
 });
 
-test('rotating discards the whole old cache at once', () => {
-	// The documented trade-off: one write can evict up to `maxSize` items, not just one.
+test('inserting beyond capacity evicts the oldest entries', () => {
 	const evicted = [];
 	const lru = new QuickLRU({
 		maxSize: 3,
@@ -1169,50 +1156,49 @@ test('rotating discards the whole old cache at once', () => {
 		lru.set(key, key);
 	}
 
-	// A strict LRU of size 3 would have dropped only `1` by the last write.
 	assert.deepEqual([...lru.keys()], ['4', '5', '6']);
 	assert.deepEqual(evicted, ['1', '2', '3']);
 });
 
-test('the cache stores at most `2 * maxSize - 1` items', () => {
-	// The documented range, so the readme claim stays verifiable.
+test('the cache stores at most `maxSize` items', () => {
 	for (const maxSize of [1, 2, 3, 5, 10]) {
 		const lru = new QuickLRU({maxSize});
 		let peak = 0;
 		for (let index = 0; index <= 4 * maxSize; index++) {
 			lru.set(`key${index}`, index);
-			peak = Math.max(peak, [...lru].length);
+			peak = Math.max(peak, lru.size, [...lru].length);
 		}
 
-		assert.equal(peak, (2 * maxSize) - 1, `maxSize: ${maxSize}`);
+		assert.equal(peak, maxSize, `maxSize: ${maxSize}`);
+		assert.equal(lru.size, maxSize);
 	}
 });
 
-test('`.size` is capped at `maxSize` while more items are stored', () => {
+test('`.size` equals the stored count after more inserts than capacity', () => {
 	const lru = new QuickLRU({maxSize: 5});
 	for (let index = 1; index <= 9; index++) {
 		lru.set(`key${index}`, index);
 	}
 
-	// The dual cache holds more than `maxSize` items, so `.size` under-reports.
-	assert.equal([...lru].length, 9);
+	assert.equal([...lru].length, 5);
 	assert.equal(lru.size, 5);
+	assert.deepEqual([...lru.keys()], ['key5', 'key6', 'key7', 'key8', 'key9']);
 });
 
 test('.size never reports more than `maxSize`', () => {
 	const lru = new QuickLRU({maxSize: 5});
 
-	// The dual cache holds up to `2 * maxSize - 1` items, so more than `maxSize` are stored here.
 	for (let index = 1; index <= 9; index++) {
 		lru.set(index, index);
 	}
 
 	assert.equal(lru.size, 5);
 
-	// `evict()` drops the oldest item where it already lives, so the count is unchanged.
+	// `evict()` drops the oldest survivor.
 	lru.evict(1);
-	assert.equal(lru.size, 5);
-	assert.equal(lru.toString(), 'QuickLRU(5/5)');
+	assert.equal(lru.size, 4);
+	assert.equal(lru.toString(), 'QuickLRU(4/5)');
+	assert.deepEqual([...lru.keys()], [6, 7, 8, 9]);
 });
 
 test('.maxSize', () => {
@@ -1231,7 +1217,8 @@ test('checks total cache size does not exceed `maxSize`', () => {
 	lru.set('1', 1);
 	lru.set('2', 2);
 	lru.get('1');
-	assert.equal(lru.__oldCache.has('1'), false);
+	assert.equal(lru.size, 2);
+	assert.deepEqual([...lru.keys()], ['2', '1']);
 });
 
 test('`onEviction` is not called for a key that is still cached', () => {
@@ -1245,7 +1232,7 @@ test('`onEviction` is not called for a key that is still cached', () => {
 
 	lru.set('1', 'old');
 	lru.set('2', 'b');
-	// `1` is now only in the old cache. Setting it again makes it recent, so the stale old copy must not be reported as an eviction.
+	// Re-setting an existing key replaces it in place and refreshes recency.
 	lru.set('1', 'new');
 	lru.set('3', 'c');
 
@@ -1293,14 +1280,16 @@ test('a throwing `onEviction` does not leave the cache inconsistent', () => {
 
 	lru.set('1', 1);
 	lru.set('2', 2);
-	lru.set('3', 3);
 
-	// This rotation reports `1` and `2` as evicted, then the callback throws.
 	assert.throws(() => {
-		lru.set('4', 4);
+		lru.set('3', 3);
 	}, {message: 'eviction failed'});
 
-	// The reported evictions must match reality.
+	// The first overflow evicts `1`; the state swap completes before the callback throws.
+	assert.deepEqual([...lru.keys()], ['2', '3']);
+	assert.equal(lru.size, 2);
+
+	lru.set('4', 4);
 	assert.deepEqual([...lru.keys()], ['3', '4']);
 	assert.equal(lru.size, 2);
 });
@@ -1573,8 +1562,8 @@ test('maxAge: calls onEviction for expired recent item', {timeout: 1000}, t => {
 
 test('maxAge: calls onEviction for expired non-recent items', {timeout: 1000}, t => {
 	t.mock.timers.enable({apis: ['Date'], now: Date.now()});
-	const expectedKeys = ['1', '2'];
-	const expectedValues = ['test', 'test2'];
+	const expectedKeys = ['1', '2', '3'];
+	const expectedValues = ['test', 'test2', 'test3'];
 
 	let isEvictionCalled = false;
 	const actualKeys = [];
@@ -1668,11 +1657,10 @@ test('maxAge: peek() lazily removes expired non-recent items', t => {
 });
 
 test('maxAge: non-recent items not expired are valid', () => {
-	const lru = new QuickLRU({maxSize: 2, maxAge: 1000});
+	const lru = new QuickLRU({maxSize: 3, maxAge: 1000});
 	lru.set('1', 'test');
 	lru.set('2', 'test2');
 	lru.set('3', 'test4');
-	// `1` is only in the old cache and its TTL is a second away, so no waiting is needed for it to still be valid.
 	assert.equal(lru.get('1'), 'test');
 });
 
@@ -1695,7 +1683,7 @@ test('maxAge: has() returns true when not expired', () => {
 });
 
 test('maxAge: has() returns true for undefined values with expiration', () => {
-	const lru = new QuickLRU({maxSize: 2, maxAge: 100});
+	const lru = new QuickLRU({maxSize: 3, maxAge: 100});
 	lru.set('1', undefined);
 	lru.set('2', 'test');
 	lru.set('3', 'test');
@@ -1892,7 +1880,7 @@ test('entriesDescending enumerates cache items newest-first', () => {
 	lru.set('a', 8);
 	lru.set('t', 4);
 	lru.set('v', 3);
-	assert.deepEqual([...lru.entriesDescending()], [['v', 3], ['t', 4], ['a', 8], ['q', 2]]);
+	assert.deepEqual([...lru.entriesDescending()], [['v', 3], ['t', 4], ['a', 8]]);
 });
 
 test('entries enumerates cache items oldest-first', () => {
@@ -1980,14 +1968,14 @@ test('resize increases capacity', () => {
 	const lru = new QuickLRU({maxSize: 2});
 	lru.set('1', 1);
 	lru.set('2', 2);
-	lru.resize(3);
+	lru.resize(5);
 	lru.set('3', 3);
 	lru.set('4', 4);
 	lru.set('5', 5);
 	assert.deepEqual([...lru.entriesAscending()], [['1', 1], ['2', 2], ['3', 3], ['4', 4], ['5', 5]]);
 });
 
-test('resize does not conflict with the same number of items', () => {
+test('resize after overflow keeps the current survivors', () => {
 	const lru = new QuickLRU({maxSize: 2});
 	lru.set('1', 1);
 	lru.set('2', 2);
@@ -1995,7 +1983,8 @@ test('resize does not conflict with the same number of items', () => {
 	lru.resize(3);
 	lru.set('4', 4);
 	lru.set('5', 5);
-	assert.deepEqual([...lru.entriesAscending()], [['1', 1], ['2', 2], ['3', 3], ['4', 4], ['5', 5]]);
+	assert.deepEqual([...lru.entriesAscending()], [['3', 3], ['4', 4], ['5', 5]]);
+	assert.equal(lru.size, 3);
 });
 
 test('resize checks parameter bounds', () => {
@@ -2181,7 +2170,7 @@ test('.evict() triggers onEviction callback', () => {
 });
 
 test('.evict() stays bounded across `maxSize` values', () => {
-	// Unique keys, and evicting more often than the recent cache fills. The keys must outnumber `maxSize`, otherwise there is nothing for the old cache to accumulate.
+	// Unique keys with frequent manual evictions must still respect the exact capacity.
 	for (const maxSize of [3, 5, 10]) {
 		const lru = new QuickLRU({maxSize});
 		for (let index = 0; index < 2000; index++) {
@@ -2191,7 +2180,8 @@ test('.evict() stays bounded across `maxSize` values', () => {
 			}
 		}
 
-		assert.ok([...lru].length <= (2 * maxSize) - 1, `maxSize ${maxSize}: stored ${[...lru].length}`);
+		assert.equal(lru.size, [...lru].length, `maxSize ${maxSize}: size matches iteration`);
+		assert.ok(lru.size <= maxSize, `maxSize ${maxSize}: stored ${lru.size}`);
 	}
 });
 
@@ -2208,13 +2198,14 @@ test('.evict() stays bounded while `maxSize` is resized', () => {
 		}
 	}
 
-	assert.ok([...lru].length <= (2 * lru.maxSize) - 1, `stored ${[...lru].length}, maxSize ${lru.maxSize}`);
+	assert.equal(lru.size, [...lru].length);
+	assert.ok(lru.size <= lru.maxSize, `stored ${lru.size}, maxSize ${lru.maxSize}`);
 });
 
 test('.evict() does not stop the cache from staying bounded', () => {
 	const lru = new QuickLRU({maxSize: 10});
 
-	// Evicting more often than the recent cache fills must not defer the rotation that discards the old cache, or the old cache grows without limit.
+	// Frequent manual eviction must not allow the single Map to grow beyond capacity.
 	for (let index = 0; index < 1000; index++) {
 		lru.set(`key${index}`, index);
 		if (index % 7 === 0) {
@@ -2222,7 +2213,8 @@ test('.evict() does not stop the cache from staying bounded', () => {
 		}
 	}
 
-	assert.ok([...lru].length <= (2 * lru.maxSize) - 1, `stored ${[...lru].length}`);
+	assert.equal(lru.size, [...lru].length);
+	assert.ok(lru.size <= lru.maxSize, `stored ${lru.size}`);
 });
 
 test('.evict() default count is 1', () => {
@@ -2722,27 +2714,27 @@ test('.evict() stress test with many items', () => {
 test('.evict() with alternating get/set/evict operations', () => {
 	const lru = new QuickLRU({maxSize: 5});
 
-	// Complex sequence of operations
 	lru.set('a', 1);
 	lru.set('b', 2);
 	lru.set('c', 3);
 
-	lru.get('a'); // Make 'a' recent (but still moves to recent cache)
-	lru.evict(1); // Should evict oldest, which is 'a' (the get moved it but it's still oldest in the recent cache)
+	lru.get('a'); // The read makes 'a' newest.
+	lru.evict(1); // The oldest remaining key is 'b'.
 
-	assert.ok(!(lru.has('a')));
-	assert.ok(lru.has('b'));
+	assert.ok(!(lru.has('b')));
 	assert.ok(lru.has('c'));
+	assert.ok(lru.has('a'));
 
 	lru.set('d', 4);
 	lru.set('e', 5);
 	lru.peek('c'); // Peek doesn't change order
-	lru.evict(2); // Should evict 'b' and 'c' (oldest)
+	lru.evict(2); // Evicts 'c' and 'a', the oldest remaining keys
 
 	assert.ok(!(lru.has('b')));
 	assert.ok(!(lru.has('c')));
 	assert.ok(lru.has('d'));
 	assert.ok(lru.has('e'));
+	assert.ok(!(lru.has('a')));
 });
 
 test('.evict() with fractional and edge numeric values', () => {
@@ -2840,10 +2832,9 @@ test('`evict()` reports the value it removed, not the one the walk captured', ()
 	assert.ok(lru.has('b'));
 });
 
-test('`evict()` drops by the recency order the walk started with', () => {
-	// Promoting a key from the callback is a write, and `evict()` has collected the whole order by the time the callback runs, so it drops the key that was oldest when the walk began rather than the one that is oldest afterwards. Documented, and pinned here so that changing it is a deliberate decision.
+test('`evict()` removes the oldest key at call time', () => {
 	const lru = new QuickLRU({
-		maxSize: 4,
+		maxSize: 5,
 		onEviction() {
 			lru.get('a');
 		},
@@ -2852,46 +2843,43 @@ test('`evict()` drops by the recency order the walk started with', () => {
 	lru.set('b', 2);
 	lru.set('c', 3);
 	lru.set('d', 4);
-	lru.set('e', 5); // Rotates, so `a` to `d` become the old cache.
-	lru.delete('d');
-	lru.set('expired', 0, {maxAge: -1}); // Reported, which is what promotes `a`.
+	lru.set('e', 5);
 
 	lru.evict(1);
 
-	// `a` is the most recently used item by then, and `b` the oldest.
-	assert.deepEqual([...lru.keys()], ['b', 'c', 'e']);
+	assert.deepEqual([...lru.keys()], ['b', 'c', 'd', 'e']);
 });
 
-test('`resize()` keeps a key the callback promoted out of the old cache', () => {
-	// The walk snapshots both key lists, so a key promoted while it runs is in neither of them as it now stands. Skipping it destroyed it: `resize()` rebuilds both caches from what the walk collected, so the item was gone with no `onEviction` to say so.
+test('`resize()` callback can refresh a surviving key', () => {
 	const reported = [];
 	const lru = new QuickLRU({
-		maxSize: 3,
+		maxSize: 4,
 		onEviction(key) {
 			reported.push(key);
 			if (key === 'a') {
-				lru.get('b');
+				lru.get('c');
 			}
 		},
 	});
-	lru.set('a', 'A', {maxAge: -1});
+	lru.set('a', 'A');
 	lru.set('b', 'B');
 	lru.set('c', 'C');
 	lru.set('d', 'D');
 
-	lru.resize(3);
+	lru.resize(2);
 
-	assert.ok(lru.has('b'), 'the promoted key survives a resize that keeps everything');
-	assert.deepEqual([...lru.keys()], ['b', 'c', 'd']);
-	assert.deepEqual(reported, ['a']);
+	assert.deepEqual(reported, ['a', 'b']);
+	assert.ok(lru.has('c'), 'the refreshed survivor remains');
+	assert.deepEqual([...lru.keys()], ['d', 'c']);
+	assert.equal(lru.size, 2);
 });
 
 test('iteration visits an old-cache key that is overwritten mid-walk', () => {
-	const lru = new QuickLRU({maxSize: 3});
+	const lru = new QuickLRU({maxSize: 4});
 	lru.set('a', 1);
 	lru.set('b', 2);
 	lru.set('c', 3);
-	lru.set('d', 4); // Rotating, so `a` to `c` are in the old cache.
+	lru.set('d', 4);
 
 	const seen = [];
 	for (const [key, value] of lru) {
@@ -2903,7 +2891,7 @@ test('iteration visits an old-cache key that is overwritten mid-walk', () => {
 		}
 	}
 
-	// The documented rule is that an overwritten key is still visited, carrying its new value. That held for a key in the recent cache and silently skipped an old one.
+	// The snapshot visits each key once and reads the current value when it reaches that key.
 	assert.deepEqual(seen, [['a', 1], ['b', 99], ['c', 3], ['d', 4]]);
 });
 
@@ -2973,14 +2961,23 @@ test('`onEviction` may read, evict and resize the cache', () => {
 
 	// The cache is still coherent: every key it reports is really there.
 	assert.ok(seen.length > 0, 'the callback ran');
-	assert.ok(observed.every(([value, has, peeked, size, keyCount]) => value === undefined && !has && peeked === undefined && size <= lru.maxSize && keyCount >= 0), 'every read saw a consistent cache');
+	assert.ok(
+		observed.every(([value, has, peeked, size, keyCount]) =>
+			value === undefined
+			&& !has
+			&& peeked === undefined
+			&& size <= lru.maxSize
+			&& keyCount >= 0,
+		),
+		'every read saw a consistent cache',
+	);
 	for (const [key, value] of lru) {
 		assert.ok(lru.has(key));
 		assert.equal(lru.get(key), value);
 	}
 
 	assert.ok(lru.size > 0, 'evict() keeps at least one item');
-	assert.equal(lru.__oldCache.has('1'), false);
+	assert.equal(lru.has('1'), false);
 });
 
 test('`evict()` keeps writes made from `onEviction`', () => {
@@ -3013,7 +3010,7 @@ test('`resize()` keeps writes made from `onEviction`', () => {
 	lru.set('c', 'C');
 	lru.set('d', 'D');
 
-	lru.resize(2);
+	lru.resize(3);
 	assert.ok(lru.has('from-callback'));
 	assert.deepEqual([...lru.keys()], ['c', 'd', 'from-callback']);
 });

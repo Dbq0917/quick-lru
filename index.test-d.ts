@@ -17,6 +17,9 @@ expectTypeOf(lru.clear()).toBe<void>();
 expectTypeOf(lru.resize(10)).toBe<void>();
 expectTypeOf(lru.evict()).toBe<void>();
 expectTypeOf(lru.evict(3)).toBe<void>();
+expectTypeOf(lru.pin('🦄')).toBe<QuickLRU<string, number>>();
+expectTypeOf(lru.unpin('🦄')).toBe<QuickLRU<string, number>>();
+expectTypeOf(lru.isPinned('🦄')).toBe<boolean>();
 
 expectTypeOf(lru.getOrInsert('🦄', 1)).toBe<number>();
 expectTypeOf(lru.getOrInsertComputed('🦄', () => 1)).toBe<number>();
@@ -87,6 +90,21 @@ const evictingLru = new QuickLRU<string, number>({
 	},
 });
 expectTypeOf(evictingLru.set('a', 1)).toBe<QuickLRU<string, number>>();
+
+const routeLru = new QuickLRU<string, number>({
+	maxSize: 50_000,
+	evictionBatchSize: 10,
+	pinnedKeys: ['hot-1'],
+	onEvictionBatch(entries) {
+		expectTypeOf(entries).toBeAssignableTo<ReadonlyArray<readonly [string, number]>>();
+		for (const [key, value] of entries) {
+			expectTypeOf(key).toBe<string>();
+			expectTypeOf(value).toBe<number>();
+		}
+	},
+});
+expectTypeOf(routeLru.pin('hot-2')).toBe<QuickLRU<string, number>>();
+expectTypeOf(routeLru.isPinned('hot-1')).toBe<boolean>();
 
 // Every method that takes a key or a value must reject the wrong type, so a signature cannot quietly widen to `any`. The callback must be synchronous, so an `async` one is rejected here rather than at runtime, where an unhandled rejection would terminate the process.
 expectError(lru.set(1, 1));

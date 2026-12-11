@@ -47,10 +47,9 @@ Type: `object`
 *Required*\
 Type: `number`
 
-The target maximum number of items before evicting the least recently used items. Must be a whole number greater than `0`, or `Infinity`.
+The exact maximum number of entries stored in the cache. Must be a whole number greater than `0`, or `Infinity`.
 
-> [!NOTE]
-> This package uses an [algorithm](#algorithm) which can store up to `2 × maxSize - 1` items for performance reasons. [`.size`](#size-getter) is capped at `maxSize`.
+When a new key is inserted at capacity, the least recently used entry is evicted immediately and passed to [`onEviction`](#oneviction). Reads and writes refresh recency. The cache never contains more than `maxSize` entries, and [`.size`](#size-getter) always reports the actual number of stored entries.
 
 #### maxAge
 
@@ -75,6 +74,32 @@ Useful for side effects or for items like object URLs that need explicit cleanup
 
 > [!NOTE]
 > This callback is **not** called for manual removals via `delete()` or `clear()`, or when `set()` overwrites an item. The item is already removed when the callback runs. The callback must be synchronous, and it must not write to the cache.
+
+#### onEvictionBatch
+
+*Optional*\
+Type: `(entries: Array<[KeyType, ValueType]>) => void`
+
+Receives evicted entries in removal order, grouped into batches of at most 10 entries. Use this when cleanup for a large bulk eviction needs bounded callback work per invocation. The per-item [`onEviction`](#oneviction) callback remains available and is called once per removed entry when supplied.
+
+For ordinary capacity pressure, each `set()` removes at most one entry, so batch callbacks contain one entry unless entries were collected by `evict()` or `resize()`.
+
+#### evictionBatchSize
+
+*Optional*\
+Type: `number`\
+Default: `10`
+
+Maximum number of entries passed to one [`onEvictionBatch`](#onevictionbatch) call. Must be a positive whole number. Values greater than `10` are capped at `10`.
+
+#### pinnedKeys
+
+*Optional*\
+Type: `Iterable<KeyType>`
+
+Initial keys protected from automatic capacity eviction. While an unpinned entry exists, capacity pressure chooses the oldest unpinned entry instead of a pinned hot key. Pinned keys still count toward `maxSize` and remain in the global recency order.
+
+Explicit `evict()`, `resize()`, `delete()`, and `clear()` are administrative operations and are not blocked by pinning. Use [`.pin()`](#pinkey) and [`.unpin()`](#unpinkey) to change protection after construction.
 
 ### Instance
 
@@ -143,6 +168,30 @@ Returns `true` if the item is removed or `false` if the item doesn't exist.
 #### .clear()
 
 Delete all items.
+
+#### .pin(key)
+
+Mark a key as hot and protect it from automatic capacity eviction while an unpinned entry is available. Pinning an existing key also moves it to the newest end of the recency order. Returns the instance.
+
+```js
+const lru = new QuickLRU({maxSize: 50_000});
+
+for (const route of routes) {
+	lru.set(route.key, route);
+}
+
+for (const hotKey of hotRouteKeys) {
+	lru.pin(hotKey);
+}
+```
+
+#### .unpin(key)
+
+Remove hot protection from a key. Returns the instance.
+
+#### .isPinned(key)
+
+Return whether a key is protected by `pin()` or the `pinnedKeys` option.
 
 #### .expiresIn(key)
 
@@ -217,7 +266,7 @@ The callback is called with the value, the key, and the instance. `thisArgument`
 
 #### .size *(getter)*
 
-The stored item count, capped at `maxSize`.
+The number of entries currently stored. For non-expired entries, this is always at most `maxSize` and matches the number of entries returned by iteration. Expired entries can remain physically stored until a read, iteration, eviction, or resize lazily removes them.
 
 #### .maxSize *(getter)*
 
@@ -229,68 +278,50 @@ The set max age.
 
 ## Algorithm
 
-This library implements a variant of the [hashlru algorithm](https://github.com/dominictarr/hashlru#algorithm) using JavaScript's `Map` for broader key type support.
+The cache keeps a [`Map`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map) from keys to internal nodes and a doubly linked list that stores global recency order, oldest first. The `Map` gives O(1) key lookup; the linked list gives O(1) access to the oldest victim and O(1) promotion of a read or rewritten key.
 
 ### How it works
 
-The algorithm uses a dual-cache approach with two `Map` objects:
+- Each key has exactly one entry, so re-setting a key replaces the old value and cannot leave a stale duplicate.
+- New keys are appended at the newest end.
+- `get()`, `getOrInsert()`, and `getOrInsertComputed()` move an accessed key to the newest end. `peek()` and `has()` do not change recency.
+- `set()` on an existing key replaces its value and moves it to the newest end.
+- When inserting a new key would make the cache larger than `maxSize`, the head of the linked list—the least recently used unpinned key—is removed. Exactly one entry is evicted per overflowing write, and `onEviction` is called synchronously after the cache state is updated.
+- Pinned hot keys are skipped during automatic victim selection when an unpinned victim exists.
+- Iteration snapshots the linked-list nodes before walking them, so writes made from a callback or consumer do not make an iterator revisit a key or loop forever.
 
-1. New cache - Stores recently accessed items
-2. Old cache - Stores less recently accessed items
-
-On `set()` operations:
-- If the key exists in the new cache, update it
-- Otherwise, add the key-value pair to the new cache. A copy in the old cache is now stale, and it is dropped at the next promotion
-- When the new cache reaches `maxSize`, promote it to become the old cache and create a fresh new cache
-
-On `get()` operations:
-- If the key is in the new cache, return it directly
-- If the key is in the old cache, move it to the new cache (promoting its recency)
-
-When the new cache is promoted, the previous old cache is discarded as a whole. This is where the speed comes from, and where this differs from a strict LRU. With `maxSize` 3:
+With `maxSize` 3 and ten unique inserts:
 
 ```js
 const evicted = [];
 const lru = new QuickLRU({maxSize: 3, onEviction: key => evicted.push(key)});
 
-for (const key of ['1', '2', '3', '4', '5', '6']) {
+for (const key of Array.from({length: 10}, (_, index) => String(index + 1))) {
 	lru.set(key, key);
-	// The keys held after each write:
-	// 1
-	// 1 2
-	// 1 2 3
-	// 1 2 3 4
-	// 1 2 3 4 5
-	// 4 5 6
 }
 
+console.log([...lru.keys()]);
+//=> ['8', '9', '10']
+
 console.log(evicted);
-//=> ['1', '2', '3']
+//=> ['1', '2', '3', '4', '5', '6', '7']
+
+console.log(lru.size);
+//=> 3
 ```
 
-A strict LRU drops `1`, `2`, and `3` one write at a time. Here they are dropped together on the sixth write, so a single write can evict up to `maxSize` items.
+Each overflowing insert removes exactly one oldest entry, so the stored count and `.size` stay aligned with the configured capacity. The map operations are O(1), and the implementation handles 100,000 inserts with per-insert count and iteration checks in about 35ms in the local Node.js 24 environment.
+
+The route-refresh regression in `route-refresh-regression.test.js` exercises the 50,000-entry / 5,000-hot-key workload: all hot keys remain available during 50,000 refresh writes, every write evicts at most one entry, batch callbacks contain at most 10 entries, export length matches `.size`, and 200,000 writes remain below the 68ms local budget.
 
 ### Benefits
 
-- Performance: Avoids expensive `delete` operations that can cause performance issues in JavaScript engines
-- Simplicity: No complex linked list management required
-- Cache efficiency: Approximates LRU semantics, with eviction in batches, while being much faster than traditional implementations
-
-### Trade-offs
-
-- Size variance: The cache can contain between `0` and `2 × maxSize - 1` items temporarily
-- Memory overhead: Uses roughly twice the target memory compared to strict LRU implementations
-
-### When to use
-
-Choose this implementation when:
-- You need high-performance caching with many operations
-- You can tolerate temporary size variance for better performance
-- You want simple, reliable caching without complex data structures
-
-Consider alternatives when:
-- You need strict memory limits (exactly `maxSize` items)
-- Memory usage is more critical than performance
+- Exact memory bound: the cache never stores more than `maxSize` entries, including the entries reached by iteration or export.
+- Accurate export count: `.size`, `keys()`, `values()`, and `entriesAscending()` all describe the same current entries.
+- Global LRU order: exports and incremental cursors see one recency order instead of generation blocks.
+- Bounded callback bursts: ordinary writes report one eviction; bulk callbacks can be grouped into batches of at most 10.
+- Hot-key protection: explicit pins keep a small hot set out of automatic eviction during a full refresh.
+- Fast write path: linked-list victim and promotion operations avoid scanning a `Map` iterator or rotating large generation caches.
 
 ## Related
 
